@@ -24,31 +24,65 @@ function getVideoDimensions(filePath) {
 // Превью-страница — это обёртка над реальным источником (VK / YouTube / RuTube и т.д.),
 // который лежит в разметке schema.org как embedUrl. Достаём его сами и отдаём в yt-dlp.
 // Требует Node 18+ (глобальный fetch). Любая ошибка -> null (бот работает как раньше).
+//
+// Куки НЕ обязательны: сначала пробуем без них — на неблокируемых IP этого достаточно.
+// Если Яндекс отдал SmartCaptcha (частая история для датацентровых IP) и заданы куки —
+// повторяем запрос с куками. Куки берутся из .env (YANDEX_COOKIE): один раз решаем капчу
+// в браузере и копируем строку Cookie запроса к yandex.ru.
+const YANDEX_CAPTCHA_RE = /captcha|showcaptcha|smartcaptcha/i
+
+async function fetchYandexPage(url, useCookie) {
+    const headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8'
+    }
+    if (useCookie && process.env.YANDEX_COOKIE) headers['Cookie'] = process.env.YANDEX_COOKIE
+
+    const res = await fetch(url, { redirect: 'follow', headers })
+    return res.text()
+}
+
+// Достаёт реальный источник из HTML превью-страницы (null, если embedUrl нет)
+function extractYandexSource(html) {
+    const m = html.match(/"embedUrl":"([^"]+)"/)
+    if (!m) return null
+
+    const embed = m[1].replace(/\\\//g, '/')
+
+    // VK: .../video_ext.php?...id=ID...oid=OID  ->  vk.com/video<OID>_<ID>
+    if (embed.includes('vk.com/video_ext.php')) {
+        const q = new URL(embed).searchParams
+        const id = q.get('id')
+        const oid = q.get('oid')
+        if (id && oid) return `https://vk.com/video${oid}_${id}`
+    }
+
+    // Остальные источники (YouTube и т.д.) yt-dlp обычно жуёт embed-ссылку напрямую
+    return embed
+}
+
 async function resolveYandexVideo(url) {
     try {
-        const res = await fetch(url, {
-            redirect: 'follow',
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
-            }
-        })
-        const html = await res.text()
+        // 1) Пробуем без кук — вдруг IP не блокируется
+        let html = await fetchYandexPage(url, false)
+        let source = extractYandexSource(html)
+        if (source) return source
 
-        const m = html.match(/"embedUrl":"([^"]+)"/)
-        if (!m) return null
-
-        const embed = m[1].replace(/\\\//g, '/')
-
-        // VK: .../video_ext.php?...id=ID...oid=OID  ->  vk.com/video<OID>_<ID>
-        if (embed.includes('vk.com/video_ext.php')) {
-            const q = new URL(embed).searchParams
-            const id = q.get('id')
-            const oid = q.get('oid')
-            if (id && oid) return `https://vk.com/video${oid}_${id}`
+        // 2) Упёрлись в капчу и есть куки — повторяем с куками
+        if (YANDEX_CAPTCHA_RE.test(html) && process.env.YANDEX_COOKIE) {
+            html = await fetchYandexPage(url, true)
+            source = extractYandexSource(html)
+            if (source) return source
         }
 
-        // Остальные источники (YouTube и т.д.) yt-dlp обычно жуёт embed-ссылку напрямую
-        return embed
+        if (YANDEX_CAPTCHA_RE.test(html)) {
+            console.log('Yandex: капча (IP заблокирован Яндексом). ' +
+                (process.env.YANDEX_COOKIE ? 'Куки не помогли или протухли.' : 'YANDEX_COOKIE не задан.'))
+        } else {
+            console.log('Yandex: embedUrl не найден на странице')
+        }
+        return null
     } catch {
         return null
     }
@@ -61,6 +95,33 @@ const bot = new Telegraf(process.env.BOT_TOKEN, {
 })
 
 bot.use(session())
+
+// Уведомления админу об ошибках. ADMIN_CHAT_ID — твой Telegram user id (узнать у @userinfobot).
+// Если не задан — уведомления просто не шлются. Защита от спама: одинаковый текст не чаще раза в 30 сек.
+const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID
+const adminNotifyThrottle = new Map()
+
+async function notifyAdmin(text) {
+    if (!ADMIN_CHAT_ID) return
+
+    const now = Date.now()
+    const last = adminNotifyThrottle.get(text)
+    if (last && now - last < 30000) return
+    adminNotifyThrottle.set(text, now)
+
+    try {
+        await bot.telegram.sendMessage(ADMIN_CHAT_ID, text, { disable_web_page_preview: true })
+    } catch (e) {
+        console.error('Не удалось отправить уведомление админу:', e.message)
+    }
+}
+
+// Короткая выжимка из ошибки yt-dlp/прочего (stderr приоритетнее, обрезаем длину)
+function errDetail(err) {
+    let d = (err && err.stderr) || (err && err.message) || String(err)
+    d = d.toString().trim()
+    return d.length > 600 ? d.slice(0, 600) + '…' : d
+}
 
 const tmpDir = path.join(__dirname, 'tmp')
 
@@ -103,6 +164,13 @@ setInterval(async () => {
     for (const [userId, startTime] of activeDownloads.entries()) {
         if (now - startTime > 10800000) { // 3 часа (скачивание длится слишком долго - удаляем блокировку)
             activeDownloads.delete(userId)
+        }
+    }
+
+    // 4. Очистка throttle уведомлений админу
+    for (const [text, lastTime] of adminNotifyThrottle.entries()) {
+        if (now - lastTime > 60000) {
+            adminNotifyThrottle.delete(text)
         }
     }
 
@@ -398,10 +466,21 @@ bot.action(/video_(.+)|mp3/, async ctx => {
 
         console.error(err)
 
-        if (err && err.message && err.message.includes('File is larger than max-filesize')) {
+        const isTooBig = /File is larger than max-filesize/.test((err && err.message) || '') ||
+            /File is larger than max-filesize/.test((err && err.stderr) || '')
+
+        if (isTooBig) {
             await ctx.reply('❌ Видео слишком большое для отправки в Telegram')
         } else {
             await ctx.reply('❌ Ошибка скачивания')
+            // Превышение размера — ожидаемо, об этом админа не дёргаем; остальное — реальный сбой
+            await notifyAdmin(
+                `❌ Ошибка скачивания\n` +
+                `User: ${ctx.from?.id}${ctx.from?.username ? ' @' + ctx.from.username : ''}\n` +
+                `Формат: ${action}\n` +
+                `URL: ${url}\n\n` +
+                errDetail(err)
+            )
         }
 
         if (fs.existsSync(output))
@@ -417,13 +496,32 @@ bot.catch((err, ctx) => {
 
     console.error('BOT ERROR', err)
 
-    ctx.reply('⚠️ Произошла ошибка')
+    notifyAdmin(
+        `⚠️ BOT ERROR\n` +
+        `User: ${ctx?.from?.id || '—'}\n` +
+        `Update: ${ctx?.updateType || '—'}\n\n` +
+        errDetail(err)
+    )
 
+    try { ctx.reply('⚠️ Произошла ошибка') } catch { }
+
+})
+
+// Необработанные сбои на уровне процесса — тоже шлём админу
+process.on('unhandledRejection', err => {
+    console.error('UNHANDLED REJECTION', err)
+    notifyAdmin('🛑 unhandledRejection\n\n' + errDetail(err))
 })
 
 bot.launch()
 
 console.log('🚀 DamirMedia Bot started')
+
+if (ADMIN_CHAT_ID) {
+    notifyAdmin('🚀 Бот запущен')
+} else {
+    console.log('ℹ️ ADMIN_CHAT_ID не задан — уведомления админу отключены')
+}
 
 process.once('SIGINT', () => bot.stop())
 process.once('SIGTERM', () => bot.stop())
