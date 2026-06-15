@@ -20,6 +20,40 @@ function getVideoDimensions(filePath) {
     return null
 }
 
+// Экстрактор yt-dlp для yandex.ru/video сломан (Яндекс убрал data_raw).
+// Превью-страница — это обёртка над реальным источником (VK / YouTube / RuTube и т.д.),
+// который лежит в разметке schema.org как embedUrl. Достаём его сами и отдаём в yt-dlp.
+// Требует Node 18+ (глобальный fetch). Любая ошибка -> null (бот работает как раньше).
+async function resolveYandexVideo(url) {
+    try {
+        const res = await fetch(url, {
+            redirect: 'follow',
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+            }
+        })
+        const html = await res.text()
+
+        const m = html.match(/"embedUrl":"([^"]+)"/)
+        if (!m) return null
+
+        const embed = m[1].replace(/\\\//g, '/')
+
+        // VK: .../video_ext.php?...id=ID...oid=OID  ->  vk.com/video<OID>_<ID>
+        if (embed.includes('vk.com/video_ext.php')) {
+            const q = new URL(embed).searchParams
+            const id = q.get('id')
+            const oid = q.get('oid')
+            if (id && oid) return `https://vk.com/video${oid}_${id}`
+        }
+
+        // Остальные источники (YouTube и т.д.) yt-dlp обычно жуёт embed-ссылку напрямую
+        return embed
+    } catch {
+        return null
+    }
+}
+
 const bot = new Telegraf(process.env.BOT_TOKEN, {
     telegram: {
         apiRoot: process.env.TG_API_BASE_URL || 'https://api.telegram.org'
@@ -90,6 +124,7 @@ bot.start(ctx => {
 🐦 Twitter / X
 📌 Pinterest
 🟢 Pikabu
+🟡 Яндекс.Видео
 
 📎 Просто отправьте ссылку.
 
@@ -114,7 +149,6 @@ bot.on('text', async ctx => {
     cooldown.set(ctx.from.id, now)
 
     if (!ctx.session) ctx.session = {}
-    ctx.session.url = url
     // сообщение ожидания
     let serviceEmoji = '🔎'
     if (url.includes('pikabu.ru')) serviceEmoji = '🟢'
@@ -122,14 +156,23 @@ bot.on('text', async ctx => {
     if (url.includes('tiktok.com')) serviceEmoji = '🎵'
     if (url.includes('instagram.com')) serviceEmoji = '📸'
     if (url.includes('vk.com')) serviceEmoji = '📺'
-    
+    if (url.includes('yandex.ru')) serviceEmoji = '🟡'
+
     const loadingMsg = await ctx.reply(`${serviceEmoji} Получаю информацию...`)
+
+    // Яндекс.Видео — достаём реальный источник из превью-страницы
+    let downloadUrl = url
+    if (/yandex\.ru\/video\//.test(url)) {
+        const resolved = await resolveYandexVideo(url)
+        if (resolved) downloadUrl = resolved
+    }
+    ctx.session.url = downloadUrl
 
     let info = null
 
     try {
 
-        info = await youtubedl(url, {
+        info = await youtubedl(downloadUrl, {
             dumpSingleJson: true,
             noWarnings: true,
             socketTimeout: 15000,
