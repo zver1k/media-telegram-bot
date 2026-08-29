@@ -30,6 +30,12 @@ function getVideoDimensions(filePath) {
 // повторяем запрос с куками. Куки берутся из .env (YANDEX_COOKIE): один раз решаем капчу
 // в браузере и копируем строку Cookie запроса к yandex.ru.
 const YANDEX_CAPTCHA_RE = /captcha|showcaptcha|smartcaptcha/i
+const DEFAULT_HANDLER_TIMEOUT_MS = 3 * 60 * 60 * 1000
+
+const configuredHandlerTimeout = Number(process.env.BOT_HANDLER_TIMEOUT_MS)
+const handlerTimeout = Number.isFinite(configuredHandlerTimeout) && configuredHandlerTimeout > 0
+    ? configuredHandlerTimeout
+    : DEFAULT_HANDLER_TIMEOUT_MS
 
 async function fetchYandexPage(url, useCookie) {
     const headers = {
@@ -89,6 +95,8 @@ async function resolveYandexVideo(url) {
 }
 
 const bot = new Telegraf(process.env.BOT_TOKEN, {
+    // Загрузка и отправка больших файлов может занимать заметно больше стандартных 90 секунд.
+    handlerTimeout,
     telegram: {
         apiRoot: process.env.TG_API_BASE_URL || 'https://api.telegram.org'
     }
@@ -523,5 +531,14 @@ if (ADMIN_CHAT_ID) {
     console.log('ℹ️ ADMIN_CHAT_ID не задан — уведомления админу отключены')
 }
 
-process.once('SIGINT', () => bot.stop())
-process.once('SIGTERM', () => bot.stop())
+function stopBot(signal) {
+    try {
+        bot.stop(signal)
+    } catch (err) {
+        // Telegraf выбрасывает эту ошибку, если сигнал пришёл до завершения bot.launch().
+        if (err?.message !== 'Bot is not running!') console.error('Ошибка остановки бота:', err)
+    }
+}
+
+process.once('SIGINT', () => stopBot('SIGINT'))
+process.once('SIGTERM', () => stopBot('SIGTERM'))
