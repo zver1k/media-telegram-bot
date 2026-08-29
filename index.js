@@ -5,7 +5,7 @@ const fsPromises = require('fs/promises')
 const path = require('path')
 const crypto = require('crypto')
 const { execSync } = require('child_process')
-require('dotenv').config()
+require('dotenv').config({ quiet: true })
 
 function getVideoDimensions(filePath) {
     try {
