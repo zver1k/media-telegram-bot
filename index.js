@@ -7,6 +7,13 @@ const crypto = require('crypto')
 const { execSync } = require('child_process')
 require('dotenv').config({ quiet: true })
 
+const downloadOptions = {
+    socketTimeout: 15,
+    jsRuntimes: `node:${process.execPath}`,
+    forceIpv4: true,
+    extractorArgs: 'youtube:skip=hls'
+}
+
 function getVideoDimensions(filePath) {
     try {
         const result = execSync(
@@ -251,8 +258,7 @@ bot.on('text', async ctx => {
         info = await youtubedl(downloadUrl, {
             dumpSingleJson: true,
             noWarnings: true,
-            socketTimeout: 15000,
-            forceIpv4: true
+            ...downloadOptions
         })
 
     } catch (err) {
@@ -375,7 +381,7 @@ bot.action(/video_(.+)|mp3/, async ctx => {
             retries: 3,
             maxFilesize: '1900M',
             noCheckCertificates: true,
-            forceIpv4: true,
+            ...downloadOptions,
             geoBypass: true
         }
 
