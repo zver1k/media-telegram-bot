@@ -57,21 +57,22 @@ async function fetchYandexPage(url, useCookie) {
 }
 
 // Достаёт реальный источник из HTML превью-страницы (null, если embedUrl нет)
+function normalizeVkEmbed(url) {
+    if (!/^https?:\/\/(?:www\.)?(?:vkvideo\.ru|vk\.com)\/video_ext\.php\?/i.test(url)) return url
+
+    const params = new URL(url.replace(/&amp;/gi, '&')).searchParams
+    const oid = params.get('oid')
+    const id = params.get('id')
+    if (!/^-?\d+$/.test(oid) || !/^\d+$/.test(id)) return url
+
+    return `https://vk.com/video${oid}_${id}`
+}
+
 function extractYandexSource(html) {
     const m = html.match(/"embedUrl":"([^"]+)"/)
     if (!m) return null
 
     const embed = m[1].replace(/\\\//g, '/')
-
-    // VK: .../video_ext.php?...id=ID...oid=OID  ->  vk.com/video<OID>_<ID>
-    if (embed.includes('vk.com/video_ext.php')) {
-        const q = new URL(embed).searchParams
-        const id = q.get('id')
-        const oid = q.get('oid')
-        if (id && oid) return `https://vk.com/video${oid}_${id}`
-    }
-
-    // Остальные источники (YouTube и т.д.) yt-dlp обычно жуёт embed-ссылку напрямую
     return embed
 }
 
@@ -249,6 +250,7 @@ bot.on('text', async ctx => {
         const resolved = await resolveYandexVideo(url)
         if (resolved) downloadUrl = resolved
     }
+    downloadUrl = normalizeVkEmbed(downloadUrl)
     ctx.session.url = downloadUrl
 
     let info = null
