@@ -14,6 +14,63 @@ const downloadOptions = {
     extractorArgs: 'youtube:skip=hls'
 }
 
+function getDownloadOptions(url) {
+    const proxy = process.env.YOUTUBE_PROXY?.trim()
+    if (!proxy) return downloadOptions
+    try {
+        const host = new URL(url).hostname.toLowerCase().replace(/\.$/, '')
+        const youtube = ['youtube.com', 'youtu.be', 'youtube-nocookie.com']
+            .some(domain => host === domain || host.endsWith('.' + domain))
+        if (youtube) return { ...downloadOptions, proxy }
+    } catch {
+        // Let yt-dlp validate non-standard URLs.
+    }
+    return downloadOptions
+}
+
+function downloadError(err, type, sending = false, url = '') {
+    const details = [err?.stderr, err?.message, err?.description].join('\n')
+    if (/larger than max-filesize|file is too big|entity too large|request too large/i.test(details))
+        return { large: true, text: type === 'mp3'
+            ? '❌ Аудиофайл слишком большой для Telegram. Попробуйте более короткую запись.'
+            : '❌ Файл слишком большой для Telegram. Выберите более низкое качество или более короткое видео.' }
+    if (sending)
+        return { text: '❌ Файл скачан, но отправить его в Telegram не удалось. Попробуйте ещё раз через несколько минут.' }
+    if (/YandexVideoPreview|Unable to extract data_raw/i.test(details))
+        return { yandex: true, text: '❌ Не удалось получить видео со страницы Яндекса.\n\nОткройте ролик на сайте-источнике, скопируйте ссылку на него и отправьте её сюда.' }
+    if (/requested format is not available|no video formats|no formats found/i.test(details))
+        return { text: type === 'mp3'
+            ? '❌ Не удалось найти аудиодорожку для MP3. Попробуйте другую ссылку на запись.'
+            : '❌ Не удалось подобрать доступный видеоформат. Пришлите прямую ссылку на ролик с сайта-источника.' }
+    if (/timed? out|timeout|connection reset|network is unreachable|temporary failure|HTTP Error (429|5\d\d)/i.test(details))
+        return { text: '⏳ Сайт временно не отвечает или ограничил запросы. Повторите попытку через несколько минут.' }
+    if (/private video|login required|sign in|HTTP Error (401|403)|geo.restricted|not available in your country/i.test(details))
+        return { text: '🔒 Сайт ограничил доступ к ролику. Пришлите ссылку на видео, доступное без входа в аккаунт.' }
+    if (/HTTP Error (404|410)|video unavailable|has been removed|not found on this server/i.test(details))
+        return { text: '❌ Ролик недоступен. Проверьте, открывается ли ссылка в браузере, или пришлите другую.' }
+    let site = 'этом сайте'
+    try { site = new URL(url).hostname } catch { }
+    if (/unsupported (?:URL|site)|URL is not supported|no suitable extractor/i.test(details))
+        return { stop: true, text: `❌ Бот не поддерживает скачивание по этой ссылке на ${site}.\n\nПришлите ссылку на сам ролик или найдите его на другом сайте.` }
+    if (/no (?:video|media) (?:could be )?found|no (?:video|media) on|does not contain (?:a )?video|no video content/i.test(details))
+        return { stop: true, text: `🔎 На этой странице не удалось найти видео. Откройте сам ролик и скопируйте ссылку из меню «Поделиться».` }
+    return { text: '❌ Не удалось скачать файл. Проверьте ссылку и повторите попытку позже. Если ошибка повторится, пришлите ссылку с другого сайта.' }
+}
+
+function videoOptions(quality) {
+    if (!['360', '720', '1080'].includes(quality))
+        return { format: 'bestvideo+bestaudio/best', mergeOutputFormat: 'mp4' }
+    // res~ выбирает ближайшую короткую сторону, в том числе у вертикальных видео.
+    // Общий поток и раздельные дорожки участвуют в одном выборе.
+    return {
+        format: 'bv*+ba/b',
+        formatSort: 'res~' + quality,
+        formatSortForce: true,
+        mergeOutputFormat: 'mp4'
+    }
+}
+
+
 function getVideoDimensions(filePath) {
     try {
         const result = execSync(
@@ -260,12 +317,20 @@ bot.on('text', async ctx => {
         info = await youtubedl(downloadUrl, {
             dumpSingleJson: true,
             noWarnings: true,
-            ...downloadOptions
+            ...getDownloadOptions(downloadUrl)
         })
 
     } catch (err) {
 
         console.log("Metadata error:", err.message)
+        const failure = downloadError(err, 'video', false, downloadUrl)
+        if (failure.yandex || failure.stop) {
+            ctx.session.url = null
+            try { await ctx.deleteMessage(loadingMsg.message_id) } catch { }
+            await ctx.reply(failure.text)
+            await notifyAdmin(`❌ Ошибка получения видео\nUser: ${ctx.from.id}\nURL: ${downloadUrl}\n\n${errDetail(err)}`)
+            return
+        }
 
     }
 
@@ -309,7 +374,7 @@ bot.on('text', async ctx => {
 ⏱ Длительность: ${duration}
 👁 Просмотры: ${views}
 
-Выберите формат:`
+Если нужного качества нет, подберу ближайшее.\nВыберите формат:`
 
         if (thumb) {
 
@@ -341,7 +406,7 @@ bot.on('text', async ctx => {
     } else {
         try { await ctx.deleteMessage(loadingMsg.message_id) } catch { }
         await ctx.reply(
-            "📥 Видео найдено\n\nВыберите формат:",
+            "📥 Ссылка получена\n\nЕсли нужного качества нет, подберу ближайшее.\nВыберите формат:",
             keyboard
         )
 
@@ -363,9 +428,19 @@ bot.action(/video_(.+)|mp3/, async ctx => {
 
     activeDownloads.set(userId, Date.now())
 
-    await ctx.answerCbQuery()
-
-    const loading = await ctx.reply('⬇️ Начинаю загрузку...')
+    let loading
+    let sending = false
+    let updates = Promise.resolve()
+    function status(text, final = false) {
+        updates = updates.then(async () => {
+            try {
+                await ctx.telegram.editMessageText(ctx.chat.id, loading.message_id, undefined, text)
+            } catch {
+                if (final) await ctx.reply(text).catch(() => {})
+            }
+        })
+        return updates
+    }
 
     const id = crypto.randomBytes(6).toString('hex')
 
@@ -377,13 +452,16 @@ bot.action(/video_(.+)|mp3/, async ctx => {
 
     try {
 
+        await ctx.answerCbQuery().catch(() => {})
+        loading = await ctx.reply('⬇️ Начинаю загрузку...')
+
         const args = {
             output,
             concurrentFragments: 8,
             retries: 3,
             maxFilesize: '1900M',
             noCheckCertificates: true,
-            ...downloadOptions,
+            ...getDownloadOptions(url),
             geoBypass: true
         }
 
@@ -394,60 +472,27 @@ bot.action(/video_(.+)|mp3/, async ctx => {
 
         } else {
 
-            if (quality === '360')
-                args.format = 'bestvideo[height<=360]+bestaudio/best[height<=360]'
-            else if (quality === '720')
-                args.format = 'bestvideo[height<=720]+bestaudio/best[height<=720]'
-            else if (quality === '1080')
-                args.format = 'bestvideo[height<=1080]+bestaudio/best[height<=1080]'
-            else
-                args.format = 'bestvideo+bestaudio/best'
-
-            args.mergeOutputFormat = 'mp4'
-
+            Object.assign(args, videoOptions(quality))
         }
 
         const subprocess = youtubedl.exec(url, args)
 
         let progress = 0
-
-        subprocess.stdout.on('data', async data => {
-
+        subprocess.stdout.on('data', data => {
             const match = data.toString().match(/\[download]\s+([\d.]+)%/)
-
-            if (match) {
-
-                const p = parseFloat(match[1])
-
-                if (p - progress > 10) {
-
-                    progress = p
-
-                    try {
-
-                        await ctx.telegram.editMessageText(
-                            ctx.chat.id,
-                            loading.message_id,
-                            undefined,
-                            `⬇️ ${p.toFixed(1)}%`
-                        )
-
-                    } catch { }
-
-                }
-
+            if (!match) return
+            const p = Number(match[1])
+            if (p - progress > 10) {
+                progress = p
+                status(`⬇️ ${p.toFixed(1)}%`)
             }
-
         })
 
         await subprocess
-
-        await ctx.telegram.editMessageText(
-            ctx.chat.id,
-            loading.message_id,
-            undefined,
-            '📤 Отправляю файл...'
-        )
+        if (!fs.existsSync(output)) throw new Error('Missing download output')
+        sending = true
+        await status('📤 Отправляю файл...')
+        let done = '✅ Готово'
 
         if (type === 'mp3') {
 
@@ -463,33 +508,21 @@ bot.action(/video_(.+)|mp3/, async ctx => {
             if (dims) {
                 videoExtra.width = dims.width
                 videoExtra.height = dims.height
+                const actual = Math.min(dims.width, dims.height)
+                if (actual > 0 && Number(quality) && actual !== Number(quality))
+                    done = `✅ Готово. Вместо ${quality}p отправлено ${actual}p — ближайшее доступное качество.`
             }
 
             await ctx.replyWithVideo({ source: output }, videoExtra)
 
         }
 
-        fs.unlinkSync(output)
-
-        await ctx.telegram.editMessageText(
-            ctx.chat.id,
-            loading.message_id,
-            undefined,
-            '✅ Готово'
-        )
-
+        await status(done, true)
     } catch (err) {
-
         console.error(err)
-
-        const isTooBig = /File is larger than max-filesize/.test((err && err.message) || '') ||
-            /File is larger than max-filesize/.test((err && err.stderr) || '')
-
-        if (isTooBig) {
-            await ctx.reply('❌ Видео слишком большое для отправки в Telegram')
-        } else {
-            await ctx.reply('❌ Ошибка скачивания')
-            // Превышение размера — ожидаемо, об этом админа не дёргаем; остальное — реальный сбой
+        const failure = downloadError(err, type, sending, url)
+        await status(failure.text, true)
+        if (!failure.large) {
             await notifyAdmin(
                 `❌ Ошибка скачивания\n` +
                 `User: ${ctx.from?.id}${ctx.from?.username ? ' @' + ctx.from.username : ''}\n` +
@@ -499,12 +532,12 @@ bot.action(/video_(.+)|mp3/, async ctx => {
             )
         }
 
-        if (fs.existsSync(output))
-            fs.unlinkSync(output)
-
+    } finally {
+        activeDownloads.delete(userId)
+        await fsPromises.unlink(output).catch(err => {
+            if (err.code !== 'ENOENT') console.error(err)
+        })
     }
-
-    activeDownloads.delete(userId)
 
 })
 
